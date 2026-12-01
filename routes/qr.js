@@ -17,46 +17,138 @@ const {
     useMultiFileAuthState,
     Browsers,
     delay,
-    fetchLatestBaileysVersion
+    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
+    makeCacheableSignalKeyStore,
+    DisconnectReason
 } = require("@whiskeysockets/baileys");
 
 const sessionDir = path.join(__dirname, "session");
+
+// Cleanup stale session dirs older than 10 minutes on startup
+try {
+    if (fs.existsSync(sessionDir)) {
+        const cutoff = Date.now() - 10 * 60 * 1000;
+        for (const entry of fs.readdirSync(sessionDir)) {
+            try {
+                const p = path.join(sessionDir, entry);
+                if (fs.statSync(p).isDirectory() && fs.statSync(p).mtimeMs < cutoff) {
+                    fs.rmSync(p, { recursive: true, force: true });
+                }
+            } catch (_) {}
+        }
+    }
+} catch (_) {}
+
+async function getWaVersion() {
+    try {
+        if (typeof fetchLatestWaWebVersion === 'function') {
+            const { version } = await fetchLatestWaWebVersion({});
+            if (version) return version;
+        }
+    } catch (_) {}
+    try {
+        const { version } = await fetchLatestBaileysVersion();
+        if (version) return version;
+    } catch (_) {}
+    return undefined;
+}
 
 router.get('/session', async (req, res) => {
     const id = giftedId();
     const sessionType = (req.query.type || 'short').toLowerCase();
     let responseSent = false;
     let sessionCleanedUp = false;
+    let pairingDone = false;
+    let aborted = false;
+    let reconnectCount = 0;
+    const MAX_RECONNECTS = 5;
+    let activeSocket = null;
+    let qrTimeout = null;
 
-    async function cleanUpSession() {
-        if (!sessionCleanedUp) {
-            await removeFile(path.join(sessionDir, id));
-            sessionCleanedUp = true;
+    function sendErrorResponse(status, message) {
+        if (!responseSent && !res.headersSent) {
+            responseSent = true;
+            res.status(status).json({ code: message });
         }
     }
 
+    async function cleanUpSession() {
+        aborted = true;
+        if (qrTimeout) {
+            clearTimeout(qrTimeout);
+            qrTimeout = null;
+        }
+        if (activeSocket) {
+            try { activeSocket.ev.removeAllListeners(); } catch (_) {}
+            try { activeSocket.ws?.close(); } catch (_) {}
+            try { activeSocket.end(undefined); } catch (_) {}
+            activeSocket = null;
+        }
+        if (!sessionCleanedUp) {
+            sessionCleanedUp = true;
+            try { await removeFile(path.join(sessionDir, id)); } catch (_) {}
+        }
+    }
+
+    // Prevent the HTTP request from hanging forever if QR never arrives
+    qrTimeout = setTimeout(async () => {
+        if (!responseSent) {
+            console.error(`[qr:${id}] Timed out waiting for QR code`);
+            sendErrorResponse(500, "QR Service is Currently Unavailable");
+            await cleanUpSession();
+        }
+    }, 30000);
+
+    const version = await getWaVersion();
+
     async function GIFTED_QR_CODE() {
-        const { version } = await fetchLatestBaileysVersion();
-       // console.log(version);
+        if (aborted) return;
+
         const { state, saveCreds } = await useMultiFileAuthState(path.join(sessionDir, id));
+
+        let Gifted;
         try {
-            let Gifted = giftedConnect({
-                version,
-                auth: state,
+            const pinoLogger = pino({ level: "fatal" }).child({ level: "fatal" });
+            Gifted = giftedConnect({
+                ...(version ? { version } : {}),
+                auth: {
+                    creds: state.creds,
+                    keys: makeCacheableSignalKeyStore(state.keys, pinoLogger),
+                },
                 printQRInTerminal: false,
-                logger: pino({ level: "silent" }),
-                browser: Browsers.macOS("Desktop"),
+                logger: pinoLogger,
+                browser: Browsers.ubuntu("Chrome"),
+                syncFullHistory: false,
+                defaultQueryTimeoutMs: undefined,
                 connectTimeoutMs: 60000,
                 keepAliveIntervalMs: 30000
             });
+            activeSocket = Gifted;
+        } catch (err) {
+            console.error(`[qr:${id}] giftedConnect failed:`, err.message);
+            sendErrorResponse(500, "QR Service is Currently Unavailable");
+            await cleanUpSession();
+            return;
+        }
 
-            Gifted.ev.on('creds.update', saveCreds);
-            Gifted.ev.on("connection.update", async (s) => {
-                const { connection, lastDisconnect, qr } = s;
+        Gifted.ev.on('creds.update', saveCreds);
 
-                if (qr && !responseSent) {
+        Gifted.ev.on("connection.update", async (s) => {
+            if (aborted) return;
+
+            const { connection, lastDisconnect, qr } = s;
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+
+            if (qr && !responseSent) {
+                try {
                     const qrImage = await QRCode.toDataURL(qr);
-                    if (!res.headersSent) {
+                    if (qrTimeout) {
+                        clearTimeout(qrTimeout);
+                        qrTimeout = null;
+                    }
+                    if (!responseSent && !res.headersSent) {
+                        responseSent = true;
                         res.send(`
                             <!DOCTYPE html>
                             <html>
@@ -192,11 +284,22 @@ router.get('/session', async (req, res) => {
                             </body>
                             </html>
                         `);
-                        responseSent = true;
                     }
+                } catch (qrErr) {
+                    console.error(`[qr:${id}] QR generation error:`, qrErr.message);
+                    sendErrorResponse(500, "Failed to generate QR code");
+                    await cleanUpSession();
+                    return;
                 }
+            }
 
-                if (connection === "open") {
+            if (connection === "open") {
+                pairingDone = true;
+                if (qrTimeout) {
+                    clearTimeout(qrTimeout);
+                    qrTimeout = null;
+                }
+                try {
                     try {
                         await Gifted.groupAcceptInvite(GC_JID);
                     } catch (e) {
@@ -233,68 +336,89 @@ router.get('/session', async (req, res) => {
                         return;
                     }
 
-                    try {
-                        let compressedData = zlib.gzipSync(sessionData);
-                        let b64data = compressedData.toString('base64');
-                        const fullSession = SESSION_PREFIX + b64data;
+                    const compressedData = zlib.gzipSync(sessionData);
+                    const b64data = compressedData.toString('base64');
+                    const fullSession = SESSION_PREFIX + b64data;
 
-                        let msgText, msgButtons;
-                        if (isConfigured() && sessionType === 'short') {
-                            const shortId = await saveSession(fullSession);
-                            const shortSession = `${SESSION_PREFIX}${shortId}`;
-                            msgText = `*SESSION ID ✅*\n\n${shortSession}`;
-                            msgButtons = [
-                                { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: shortSession }) },
-                                { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
-                                { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
-                            ];
-                        } else {
-                            msgText = `*SESSION ID ✅*\n\n${fullSession}`;
-                            msgButtons = [
-                                { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: fullSession }) },
-                                { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
-                                { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
-                            ];
-                        }
-
-                        await sendButtons(Gifted, Gifted.user.id, {
-                            title: '',
-                            text: msgText,
-                            footer: MSG_FOOTER,
-                            buttons: msgButtons
-                        });
-
-                        await delay(2000);
-                        await Gifted.ws.close();
-                    } catch (sendError) {
-                        console.error("Error sending session:", sendError);
-                    } finally {
-                        await cleanUpSession();
+                    let msgText, msgButtons;
+                    if (isConfigured() && sessionType === 'short') {
+                        const shortId = await saveSession(fullSession);
+                        const shortSession = `${SESSION_PREFIX}${shortId}`;
+                        msgText = `*SESSION ID ✅*\n\n${shortSession}`;
+                        msgButtons = [
+                            { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: shortSession }) },
+                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
+                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
+                        ];
+                    } else {
+                        msgText = `*SESSION ID ✅*\n\n${fullSession}`;
+                        msgButtons = [
+                            { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: fullSession }) },
+                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
+                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
+                        ];
                     }
 
-                } else if (connection === "close" && lastDisconnect && lastDisconnect.error && lastDisconnect.error.output?.statusCode != 401) {
-                    await delay(10000);
+                    let sessionSent = false, sendAttempts = 0;
+                    while (sendAttempts < 3 && !sessionSent) {
+                        try {
+                            await sendButtons(Gifted, Gifted.user.id, {
+                                title: '',
+                                text: msgText,
+                                footer: MSG_FOOTER,
+                                buttons: msgButtons
+                            });
+                            sessionSent = true;
+                        } catch (sendError) {
+                            console.error(`[qr:${id}] Send attempt ${sendAttempts + 1} failed:`, sendError.message);
+                            sendAttempts++;
+                            if (sendAttempts < 3) await delay(3000);
+                        }
+                    }
+
+                    await delay(2000);
+                } catch (sendError) {
+                    console.error(`[qr:${id}] Error sending session:`, sendError);
+                } finally {
+                    await cleanUpSession();
+                }
+
+            } else if (connection === "close") {
+                const isFatal =
+                    pairingDone ||
+                    aborted ||
+                    statusCode === DisconnectReason.loggedOut ||
+                    statusCode === 401 ||
+                    statusCode === 403 ||
+                    statusCode === DisconnectReason.timedOut ||
+                    statusCode === 408 ||
+                    reconnectCount >= MAX_RECONNECTS ||
+                    (!responseSent && reconnectCount >= 3);
+
+                if (isFatal) {
+                    console.error(`[qr:${id}] Closing permanently (status=${statusCode}, done=${pairingDone}, retries=${reconnectCount})`);
+                    sendErrorResponse(500, "QR Service is Currently Unavailable");
+                    await cleanUpSession();
+                    return;
+                }
+
+                // Reconnect quickly on 515 (restart required after QR scan)
+                reconnectCount++;
+                const waitMs = statusCode === DisconnectReason.restartRequired || statusCode === 515 ? 1500 : 3000;
+                await delay(waitMs);
+                if (!aborted) {
                     GIFTED_QR_CODE();
                 }
-            });
-        } catch (err) {
-            console.error("Main error:", err);
-            if (!responseSent) {
-                res.status(500).json({ code: "QR Service is Currently Unavailable" });
-                responseSent = true;
             }
-            await cleanUpSession();
-        }
+        });
     }
 
     try {
         await GIFTED_QR_CODE();
     } catch (finalError) {
-        console.error("Final error:", finalError);
+        console.error(`[qr:${id}] Final error:`, finalError);
+        sendErrorResponse(500, "Service Error");
         await cleanUpSession();
-        if (!responseSent) {
-            res.status(500).json({ code: "Service Error" });
-        }
     }
 });
 
