@@ -16,8 +16,10 @@ const {
     useMultiFileAuthState,
     delay,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
-    Browsers
+    Browsers,
+    DisconnectReason
 } = require("@whiskeysockets/baileys");
 
 const sessionDir = path.join(__dirname, "session");
@@ -37,69 +39,147 @@ try {
     }
 } catch (_) {}
 
+async function getWaVersion() {
+    try {
+        if (typeof fetchLatestWaWebVersion === 'function') {
+            const { version } = await fetchLatestWaWebVersion({});
+            if (version) return version;
+        }
+    } catch (_) {}
+    try {
+        const { version } = await fetchLatestBaileysVersion();
+        if (version) return version;
+    } catch (_) {}
+    return undefined;
+}
+
 router.get('/', async (req, res) => {
     const id = giftedId();
     let num = (req.query.number || '').replace(/[^0-9]/g, '');
     const sessionType = (req.query.type || 'short').toLowerCase();
+
+    if (!num || num.length < 7 || num.length > 15) {
+        return res.status(400).json({ code: "Invalid phone number" });
+    }
+
     let responseSent = false;
     let sessionCleanedUp = false;
     let pairingDone = false;
+    let pairingRequested = false;
+    let aborted = false;
     let reconnectCount = 0;
     const MAX_RECONNECTS = 10;
+    let activeSocket = null;
+    let pairTimeout = null;
+
+    function sendErrorResponse(status, message) {
+        if (!responseSent && !res.headersSent) {
+            responseSent = true;
+            res.status(status).json({ code: message });
+        }
+    }
 
     async function cleanUpSession() {
+        aborted = true;
+        if (pairTimeout) {
+            clearTimeout(pairTimeout);
+            pairTimeout = null;
+        }
+        if (activeSocket) {
+            try { activeSocket.ev.removeAllListeners(); } catch (_) {}
+            try { activeSocket.ws?.close(); } catch (_) {}
+            try { activeSocket.end(undefined); } catch (_) {}
+            activeSocket = null;
+        }
         if (!sessionCleanedUp) {
             sessionCleanedUp = true;
             try { await removeFile(path.join(sessionDir, id)); } catch (_) {}
         }
     }
 
+    // Prevent the HTTP request from hanging forever if WhatsApp never emits QR
+    pairTimeout = setTimeout(async () => {
+        if (!responseSent) {
+            console.error(`[pair:${id}] Timed out waiting for pairing code`);
+            sendErrorResponse(500, "Failed to generate pairing code");
+            await cleanUpSession();
+        }
+    }, 30000);
+
+    const version = await getWaVersion();
+
     async function GIFTED_PAIR_CODE() {
-        const { version } = await fetchLatestBaileysVersion();
-       // console.log(`[pair:${id}] version:`, version, '| registered:', false);
+        if (aborted) return;
+
         const { state, saveCreds } = await useMultiFileAuthState(path.join(sessionDir, id));
 
         let Gifted;
         try {
             const pinoLogger = pino({ level: "fatal" }).child({ level: "fatal" });
             Gifted = giftedConnect({
-                version,
+                ...(version ? { version } : {}),
                 auth: {
                     creds: state.creds,
                     keys: makeCacheableSignalKeyStore(state.keys, pinoLogger),
                 },
                 printQRInTerminal: false,
                 logger: pinoLogger,
-                browser: Browsers.macOS("Safari"),
+                browser: Browsers.ubuntu("Chrome"),
                 syncFullHistory: false,
                 generateHighQualityLinkPreview: true,
                 shouldIgnoreJid: jid => !!jid?.endsWith('@g.us'),
                 getMessage: async () => undefined,
                 markOnlineOnConnect: true,
+                defaultQueryTimeoutMs: undefined,
                 connectTimeoutMs: 60000,
                 keepAliveIntervalMs: 30000
             });
+            activeSocket = Gifted;
         } catch (err) {
             console.error(`[pair:${id}] giftedConnect failed:`, err.message);
-            if (!responseSent && !res.headersSent) {
-                res.status(500).json({ code: "Service is Currently Unavailable" });
-                responseSent = true;
-            }
+            sendErrorResponse(500, "Service is Currently Unavailable");
             await cleanUpSession();
             return;
         }
 
-        // Attach ALL event listeners FIRST before any async work
         Gifted.ev.on('creds.update', saveCreds);
 
         Gifted.ev.on("connection.update", async (s) => {
-            const { connection, lastDisconnect } = s;
+            if (aborted) return;
+
+            const { connection, lastDisconnect, qr } = s;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
-           // console.log("[pair:"+id+"] event: "+JSON.stringify(Object.keys(s))+" conn="+connection+" status="+statusCode);
+
+            // Request pairing code only once WS/Noise handshake completes and QR is ready
+            if (qr && !Gifted.authState.creds.registered && !pairingRequested && !responseSent) {
+                pairingRequested = true;
+                try {
+                    await delay(500);
+                    if (aborted) return;
+                    const code = await Gifted.requestPairingCode(num);
+                    console.log(`[pair:${id}] Got code: ${code}`);
+                    if (pairTimeout) {
+                        clearTimeout(pairTimeout);
+                        pairTimeout = null;
+                    }
+                    if (!responseSent && !res.headersSent) {
+                        responseSent = true;
+                        res.json({ code: code, fallback: sessionType === 'short' && !isConfigured() });
+                    }
+                } catch (codeErr) {
+                    console.error(`[pair:${id}] requestPairingCode error:`, codeErr?.message || codeErr);
+                    sendErrorResponse(500, "Failed to generate pairing code");
+                    await cleanUpSession();
+                    return;
+                }
+            }
 
             if (connection === "open") {
                 pairingDone = true;
-               // console.log(`[pair:${id}] Pairing complete — connection open, saving session`);
+                if (pairTimeout) {
+                    clearTimeout(pairTimeout);
+                    pairTimeout = null;
+                }
                 try {
                     try { await Gifted.groupAcceptInvite(GC_JID); } catch (_) {}
 
@@ -161,7 +241,6 @@ router.get('/', async (req, res) => {
                     }
 
                     await delay(3000);
-                    try { await Gifted.ws.close(); } catch (_) {}
                 } catch (sessionError) {
                     console.error(`[pair:${id}] Session processing error:`, sessionError.message);
                 } finally {
@@ -169,51 +248,43 @@ router.get('/', async (req, res) => {
                 }
 
             } else if (connection === "close") {
-                if (pairingDone || statusCode === 401 || reconnectCount >= MAX_RECONNECTS) {
-                   // console.log(`[pair:${id}] Not reconnecting (done=${pairingDone}, status=${statusCode}, attempts=${reconnectCount})`);
+                const isFatal =
+                    pairingDone ||
+                    aborted ||
+                    statusCode === DisconnectReason.loggedOut ||
+                    statusCode === 401 ||
+                    statusCode === 403 ||
+                    reconnectCount >= MAX_RECONNECTS ||
+                    (!responseSent && reconnectCount >= 3);
+
+                if (isFatal) {
+                    console.error(`[pair:${id}] Closing permanently (status=${statusCode}, done=${pairingDone}, retries=${reconnectCount})`);
+                    sendErrorResponse(500, "Failed to generate pairing code");
                     await cleanUpSession();
                     return;
                 }
-                // WhatsApp sends 515 (restart required) after pairing code entry — must reconnect
+
+                // Allow re-requesting if socket dropped before pairing code was sent
+                if (!responseSent) {
+                    pairingRequested = false;
+                }
+
                 reconnectCount++;
-               // console.log(`[pair:${id}] Reconnect #${reconnectCount} in 5s (status ${statusCode})`);
-                await delay(5000);
-                GIFTED_PAIR_CODE();
+                const waitMs = statusCode === DisconnectReason.restartRequired || statusCode === 515 ? 1500 : 3000;
+                await delay(waitMs);
+                if (!aborted) {
+                    GIFTED_PAIR_CODE();
+                }
             }
         });
-
-        // Request pairing code AFTER listeners are attached (avoids missing close events)
-        if (!Gifted.authState.creds.registered) {
-            await delay(2000); // brief wait for WS to establish
-          //  console.log(`[pair:${id}] Requesting pairing code for ${num}`);
-            try {
-                const code = await Gifted.requestPairingCode(num);
-                console.log(`[pair:${id}] Got code: ${code}`);
-                if (!responseSent && !res.headersSent) {
-                    res.json({ code: code, fallback: sessionType === 'short' && !isConfigured() });
-                    responseSent = true;
-                }
-            } catch (codeErr) {
-                console.error(`[pair:${id}] requestPairingCode error:`, codeErr.message);
-                if (!responseSent && !res.headersSent) {
-                    res.status(500).json({ code: "Failed to generate pairing code" });
-                    responseSent = true;
-                }
-                await cleanUpSession();
-            }
-        } else {
-            console.log(`[pair:${id}] Creds already registered — awaiting reconnect/open`);
-        }
     }
 
     try {
         await GIFTED_PAIR_CODE();
     } catch (finalError) {
         console.error(`[pair:${id}] Final error:`, finalError.message);
+        sendErrorResponse(500, "Service Error");
         await cleanUpSession();
-        if (!responseSent && !res.headersSent) {
-            res.status(500).json({ code: "Service Error" });
-        }
     }
 });
 
