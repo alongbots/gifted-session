@@ -69,12 +69,16 @@ router.get('/', async (req, res) => {
         fetchLatestWaWebVersion,
         makeCacheableSignalKeyStore,
         Browsers,
-        DisconnectReason
+        DisconnectReason,
+        jidNormalizedUser
     } = baileys;
+
+    const normalizeJid = jidNormalizedUser || ((jid) => jid ? jid.replace(/:\d+@/, '@') : jid);
 
     let responseSent = false;
     let sessionCleanedUp = false;
     let pairingDone = false;
+    let processingOpen = false;
     let pairingRequested = false;
     let aborted = false;
     let reconnectCount = 0;
@@ -182,70 +186,94 @@ router.get('/', async (req, res) => {
                 }
             }
 
-            if (connection === "open") {
+            if (connection === "open" && !processingOpen) {
+                processingOpen = true;
                 pairingDone = true;
                 if (pairTimeout) {
                     clearTimeout(pairTimeout);
                     pairTimeout = null;
                 }
-                try {
-                    try { await Gifted.groupAcceptInvite(GC_JID); } catch (_) {}
+                console.log(`[pair:${id}] Connection open for ${Gifted.user?.id}`);
 
-                    await delay(50000);
+                try {
+                    // Brief wait so creds.json finishes flushing to disk
+                    await delay(3000);
 
                     let sessionData = null;
                     let attempts = 0;
+                    const credsPath = path.join(sessionDir, id, "creds.json");
                     while (attempts < 15 && !sessionData) {
                         try {
-                            const credsPath = path.join(sessionDir, id, "creds.json");
                             if (fs.existsSync(credsPath)) {
                                 const data = fs.readFileSync(credsPath);
-                                if (data && data.length > 100) { sessionData = data; break; }
+                                if (data && data.length > 100) {
+                                    sessionData = data;
+                                    break;
+                                }
                             }
-                            await delay(8000);
-                        } catch (_) { await delay(2000); }
+                        } catch (_) {}
                         attempts++;
+                        await delay(1000);
                     }
 
-                    if (!sessionData) { await cleanUpSession(); return; }
+                    if (!sessionData) {
+                        console.error(`[pair:${id}] creds.json not found or empty`);
+                        await cleanUpSession();
+                        return;
+                    }
 
                     const compressedData = zlib.gzipSync(sessionData);
                     const b64data = compressedData.toString('base64');
                     const fullSession = SESSION_PREFIX + b64data;
 
-                    let msgText, msgButtons;
+                    let sessionToSend = fullSession;
                     if (isConfigured() && sessionType === 'short') {
-                        const shortId = await saveSession(fullSession);
-                        const shortSession = `${SESSION_PREFIX}${shortId}`;
-                        msgText = `*SESSION ID ✅*\n\n${shortSession}`;
-                        msgButtons = [
-                            { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: shortSession }) },
-                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
-                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
-                        ];
-                    } else {
-                        msgText = `*SESSION ID ✅*\n\n${fullSession}`;
-                        msgButtons = [
-                            { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: fullSession }) },
-                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
-                            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
-                        ];
+                        try {
+                            const shortId = await saveSession(fullSession);
+                            sessionToSend = `${SESSION_PREFIX}${shortId}`;
+                        } catch (dbErr) {
+                            console.error(`[pair:${id}] saveSession failed, falling back to long:`, dbErr.message);
+                        }
                     }
 
-                    await delay(5000);
-                    let sessionSent = false, sendAttempts = 0;
-                    while (sendAttempts < 5 && !sessionSent) {
+                    const targetJid = normalizeJid(Gifted.user?.id) || `${num}@s.whatsapp.net`;
+                    const msgText = `*SESSION ID ✅*\n\n${sessionToSend}`;
+                    const msgButtons = [
+                        { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: 'Copy Session', copy_code: sessionToSend }) },
+                        { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Visit Bot Repo', url: BOT_REPO }) },
+                        { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Join WaChannel', url: WA_CHANNEL }) }
+                    ];
+
+                    // 1. Always send a plain-text message with the Session ID (guaranteed delivery)
+                    let textSent = false;
+                    for (let i = 0; i < 4 && !textSent; i++) {
                         try {
-                            await sendButtons(Gifted, Gifted.user.id, {
-                                title: '', text: msgText, footer: MSG_FOOTER, buttons: msgButtons
-                            });
-                            sessionSent = true;
-                            console.log(`[pair:${id}] Session sent successfully`);
-                        } catch (sendError) {
-                            console.error(`[pair:${id}] Send attempt ${sendAttempts + 1} failed:`, sendError.message);
-                            sendAttempts++;
-                            if (sendAttempts < 5) await delay(3000);
+                            await Gifted.sendMessage(targetJid, { text: `${msgText}\n\n_${MSG_FOOTER}_` });
+                            textSent = true;
+                            console.log(`[pair:${id}] Plain session sent to ${targetJid}`);
+                        } catch (err) {
+                            console.error(`[pair:${id}] sendMessage attempt ${i + 1} failed:`, err.message);
+                            await delay(2000);
                         }
+                    }
+
+                    // 2. Optionally also send interactive buttons (won't block delivery if WhatsApp drops it)
+                    try {
+                        await sendButtons(Gifted, targetJid, {
+                            title: '',
+                            text: msgText,
+                            footer: MSG_FOOTER,
+                            aimode: true,
+                            buttons: msgButtons
+                        });
+                        console.log(`[pair:${id}] Button session sent to ${targetJid}`);
+                    } catch (btnErr) {
+                        console.warn(`[pair:${id}] sendButtons skipped:`, btnErr.message);
+                    }
+
+                    // 3. Join group AFTER session is already delivered
+                    if (GC_JID) {
+                        try { await Gifted.groupAcceptInvite(GC_JID); } catch (_) {}
                     }
 
                     await delay(3000);
@@ -256,6 +284,12 @@ router.get('/', async (req, res) => {
                 }
 
             } else if (connection === "close") {
+                // Do not delete creds.json while connection === "open" is actively sending the session
+                if (processingOpen) {
+                    console.log(`[pair:${id}] Socket closed during open processing (status=${statusCode})`);
+                    return;
+                }
+
                 const isFatal =
                     pairingDone ||
                     aborted ||
