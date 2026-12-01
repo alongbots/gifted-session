@@ -2,15 +2,19 @@
   "name": "atassa-session",
   "main": "./index.js",
   "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "start": "pm2 start index.js --deep-monitoring --attach --name giftedsess",
+    "start": "node index.js",
+    "pm2:start": "pm2 start index.js --deep-monitoring --attach --name giftedsess",
     "stop": "pm2 stop giftedsess",
     "restart": "pm2 restart giftedsess"
   },
   "author": "Gifted Tech",
   "license": "MIT",
   "dependencies": {
-    "@whiskeysockets/baileys": "npm:baileys@6.7.21",
+    "@whiskeysockets/baileys": "npm:baileys@7.0.0-rc14",
     "body-parser": "*",
     "dotenv": "*",
     "express": "*",
